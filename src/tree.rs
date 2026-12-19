@@ -1,13 +1,14 @@
 //! Renders repository, file, and symbol topology, and finds declarations by name.
 
-use crate::walk::{FileInfo, Unit};
+use crate::location::{self, Selector};
+use crate::walk::{is_named, FileInfo, Unit};
 use std::{cmp::Reverse, collections::BTreeMap, fs, path::Path};
 
 /// Displays repository, file, or symbol detail according to the target path, returning
 /// false when a symbol is missing or ambiguous.
 pub fn inspect(target: &str) -> Result<bool, String> {
-    if let Some((path, symbol)) = target.split_once("::") {
-        return show_symbol(path, symbol);
+    if let Some((path, symbol)) = location::target(target) {
+        return show_symbol(path, symbol, false);
     }
     match Path::new(target).is_file() {
         true => show_file(target)?,
@@ -16,35 +17,52 @@ pub fn inspect(target: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Displays a repository tree with available descriptions.
+/// A directory with sorted children, or a file with its description.
+#[derive(Default)]
+struct Entry {
+    children: BTreeMap<String, Entry>,
+    doc: Option<String>,
+}
+
+type Rows = Vec<(String, Option<String>)>;
+
+/// Builds the directory tree once so rendering a branch never scans later files.
 fn run_directory(root: &str) -> Result<(), String> {
     let canonical = fs::canonicalize(root).map_err(|e| format!("{root}: {e}"))?;
-    let files = crate::paths::analyse(&[&canonical], &canonical, true)?;
-    let files = files.map(|file| (file.path, file.doc)).collect();
-    let root_name = Path::new(root)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(root);
-    let entries = tree_entries(root, files);
-    let width = align_width(entries.iter().enumerate().map(|(index, (parts, _))| {
-        render_prefix(index, parts, &entries).chars().count()
-            + parts.last().map_or(0, |name| name.chars().count())
-    }));
-    let root_doc = read_docstring(Path::new(root));
-    print_entry(&format!("{root_name}/"), root_doc, width);
-    for (index, (parts, description)) in entries.iter().enumerate() {
-        let directory = entries
-            .get(index + 1)
-            .is_some_and(|(next, _)| next.starts_with(parts));
-        let prefix = format!(
-            "{}{}{}",
-            render_prefix(index, parts, &entries),
-            parts.last().map_or("", String::as_str),
-            if directory { "/" } else { "" }
-        );
-        print_entry(&prefix, description.clone(), width);
+    let mut tree = Entry::default();
+    for file in crate::paths::analyse(&[&canonical], &canonical, true)? {
+        let mut entry = &mut tree;
+        for name in file.path.split('/') {
+            entry = entry.children.entry(name.to_owned()).or_default();
+        }
+        entry.doc = file.doc;
     }
+    let path = Path::new(root);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(root);
+    let mut rows = Vec::new();
+    branches(tree, path, "", &mut rows);
+    listing(&format!("{name}/"), read_docstring(path), rows);
     Ok(())
+}
+
+/// Adds a continuation rail down each subtree followed by another sibling.
+fn branches(tree: Entry, path: &Path, prefix: &str, rows: &mut Rows) {
+    let last = tree.children.len().saturating_sub(1);
+    for (i, (name, child)) in tree.children.into_iter().enumerate() {
+        let (branch, rail) = if i == last {
+            ("└─ ", "   ")
+        } else {
+            ("├─ ", "│  ")
+        };
+        let label = format!("{prefix}{branch}{name}");
+        if child.children.is_empty() {
+            rows.push((label, child.doc));
+        } else {
+            let dir = path.join(name);
+            rows.push((label + "/", read_docstring(&dir)));
+            branches(child, &dir, &format!("{prefix}{rail}"), rows);
+        }
+    }
 }
 
 /// Reads a directory's description: the first line of its `.docstring` file.
@@ -56,76 +74,93 @@ fn read_docstring(directory: &Path) -> Option<String> {
 
 /// Displays a file description and its declaration outline.
 fn show_file(path: &str) -> Result<(), String> {
-    let (_, file) = read(path)?;
+    let (_, file) = read(path, None)?;
     let mut units: Vec<_> = file.units().collect();
     units.sort_by_key(|(u, kind)| (u.line_start, Reverse(u.line_end), *kind == "function"));
-    let lines = |u: &Unit| (u.line_start, u.line_end);
-    let rows: Vec<_> = (units.iter())
-        .map(|(s, _)| {
-            let contains =
-                |(o, _): &&(&Unit, _)| o.line_start <= s.line_start && s.line_end <= o.line_end;
-            let containers = units.iter().filter(contains);
-            let mut ranges: Vec<_> = containers.map(|(o, _)| lines(o)).collect();
-            ranges.dedup();
-            let depth = ranges.len();
-            let indent = "  ".repeat(depth);
-            let row = format!("{indent}{} (L{}–{})", s.name, s.line_start, s.line_end);
-            (row, s.doc.clone())
-        })
-        .collect();
-    let width = align_width(rows.iter().map(|(prefix, _)| prefix.chars().count()));
-    print_entry(path, file.doc, width);
-    for (prefix, description) in rows {
-        print_entry(&prefix, description, width);
+    let mut rows = Vec::new();
+    let mut containers = Vec::new();
+    for (unit, _) in units {
+        let range = (unit.line_start, unit.line_end);
+        containers.retain(|&(_, end)| end >= unit.line_end);
+        if containers.last() != Some(&range) {
+            containers.push(range);
+        }
+        let indent = "  ".repeat(containers.len());
+        rows.push((indent + &unit.label(), unit.doc.clone()));
     }
+    listing(path, file.doc, rows);
     Ok(())
 }
 
-/// Picks the description column, ignoring entries too long to align with the rest.
-fn align_width(widths: impl Iterator<Item = usize>) -> usize {
-    widths.filter(|width| *width <= 40).max().unwrap_or(0) + 2
+impl Unit {
+    /// A symbol with its source range, as shown in outlines and scores.
+    pub fn label(&self) -> String {
+        format!("{} (L{}–{})", self.name, self.line_start, self.line_end)
+    }
 }
 
-/// Displays the source of every declaration named exactly `name` in the named file only,
-/// or of the one whose last segment it is; lists the candidates when several or none match.
-fn show_symbol(path: &str, name: &str) -> Result<bool, String> {
-    let (source, file) = read(path)?;
-    let named: Vec<_> = (file.units().map(|(unit, _)| unit))
-        .filter(|unit| is_named(&unit.name, name))
-        .collect();
-    let exact = named.iter().any(|unit| unit.name == name);
-    let shown: Vec<_> = named
+/// Aligns short entries, ignoring long labels when choosing the description column.
+fn listing(header: &str, doc: Option<String>, rows: Rows) {
+    let widths = rows
         .iter()
-        .filter(|unit| !exact || unit.name == name)
+        .map(|(s, _)| s.trim_end_matches('/').chars().count());
+    let width = widths.filter(|&w| w <= 40).max().unwrap_or(0) + 2;
+    print_entry(header, doc, width);
+    for (prefix, description) in rows {
+        print_entry(&prefix, description, width);
+    }
+}
+
+/// Shows source or score for each exact match, falling back to a unique short name.
+pub fn show_symbol(path: &str, selector: Selector<'_>, explain: bool) -> Result<bool, String> {
+    if let Selector::At(pos) = selector {
+        pos.validate()?;
+    }
+    let (source, file) = read(path, explain.then_some(selector))?;
+    let name = match selector {
+        Selector::At(pos) => return Ok(location::show(&source, file, pos, explain)),
+        Selector::Name(name) => name,
+    };
+    let mut shown: Vec<_> = file
+        .units()
+        .filter(|(_, kind)| !explain || *kind == "function")
+        .map(|(u, _)| u)
+        .filter(|u| is_named(&u.name, name))
         .collect();
-    if !exact && shown.len() != 1 {
+    if shown.iter().any(|u| u.name == name) {
+        shown.retain(|u| u.name == name);
+    } else if shown.len() != 1 {
         println!("{} matches for '{path}::{name}':", shown.len());
         for unit in shown {
-            println!(
-                "{path}::{} (L{}–{})",
-                unit.name, unit.line_start, unit.line_end
-            );
+            println!("{path}::{}", unit.label());
         }
         return Ok(false);
     }
     for unit in shown {
-        let (start, end) = (unit.line_start, unit.line_end);
-        println!("{path}::{} (L{start}–{end})", unit.name);
-        for line in source.lines().skip(start - 1).take(end + 1 - start) {
-            println!("{line}");
-        }
+        let lines = source.lines().take(unit.line_end).skip(unit.line_start - 1);
+        show_unit(path, unit, lines);
     }
     Ok(true)
 }
 
+pub fn show_unit<'a>(path: &str, unit: &Unit, lines: impl Iterator<Item = &'a str>) {
+    if let Some(costs) = &unit.costs {
+        return crate::report::explain(path, unit, lines, costs);
+    }
+    println!("{path}::{}", unit.label());
+    for line in lines {
+        println!("{line}");
+    }
+}
+
 /// Reads and analyses one named file, refusing anything else (a FIFO would block).
-fn read(path: &str) -> Result<(String, FileInfo), String> {
+pub fn read(path: &str, explain: Option<Selector<'_>>) -> Result<(String, FileInfo), String> {
     let error = |e: std::io::Error| format!("{path}: {e}");
     if !fs::metadata(path).map_err(error)?.is_file() {
         return Err(format!("{path}: not a file"));
     }
     let source = fs::read_to_string(path).map_err(error)?;
-    let file = crate::walk::analyse(path, &source).map_err(|e| format!("{path}: {e}"))?;
+    let file = crate::walk::analyse(path, &source, explain).map_err(|e| format!("{path}: {e}"))?;
     Ok((source, file))
 }
 
@@ -158,11 +193,6 @@ fn matches(path: &str, name: &str, query: &str) -> bool {
             .any(|path| query == format!("{path}::{name}"))
 }
 
-/// Matches a symbol by its full name or by the last segment of `View.render` or `Type::method`.
-fn is_named(symbol: &str, query: &str) -> bool {
-    symbol == query || symbol.rsplit(['.', ':']).next() == Some(query)
-}
-
 /// Fits a description beside a tree entry, cutting it to the line.
 fn print_entry(prefix: &str, description: Option<String>, target_width: usize) {
     let Some(description) = description else {
@@ -175,47 +205,9 @@ fn print_entry(prefix: &str, description: Option<String>, target_width: usize) {
     println!("{prefix}  #{separator} {description}");
 }
 
-fn truncate_right(text: &str, width: usize) -> String {
+pub fn truncate_right(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_owned();
     }
     text.chars().take(width - 3).collect::<String>() + "..."
-}
-
-/// Path components and description of one file or directory.
-type Entry = (Vec<String>, Option<String>);
-
-/// Builds one entry per source file and containing directory, ordered by path components.
-fn tree_entries(root: &str, files: Vec<(String, Option<String>)>) -> Vec<Entry> {
-    let mut descriptions = BTreeMap::new();
-    for (path, description) in files {
-        let parts: Vec<String> = path.split('/').map(str::to_owned).collect();
-        for index in 1..parts.len() {
-            let directory = &parts[..index];
-            descriptions
-                .entry(directory.to_vec())
-                .or_insert_with(|| read_docstring(&Path::new(root).join(directory.join("/"))));
-        }
-        descriptions.insert(parts, description);
-    }
-    descriptions.into_iter().collect()
-}
-
-/// Renders branch connectors based on later siblings.
-fn render_prefix(index: usize, parts: &[String], entries: &[Entry]) -> String {
-    let later = |depth| has_later_sibling(index, &parts[..depth], entries);
-    let rails = (1..parts.len()).map(|depth| if later(depth) { "│  " } else { "   " });
-    let branch = if later(parts.len()) {
-        "├─ "
-    } else {
-        "└─ "
-    };
-    rails.chain([branch]).collect()
-}
-
-fn has_later_sibling(index: usize, path: &[String], entries: &[Entry]) -> bool {
-    let (name, parent) = path.split_last().expect("paths have a final component");
-    entries[index + 1..].iter().any(|(parts, _)| {
-        parts.starts_with(parent) && parts.get(parent.len()).is_some_and(|next| next != name)
-    })
 }

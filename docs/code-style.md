@@ -26,7 +26,7 @@ Avoid comments that merely repeat the name or implementation:
 Prefer one short sentence or two compact clauses. The description should remain useful when rendered beside a tree entry:
 
 ```text
-src/lang.rs            # Maps extensions to languages and their syntax tables
+src/lang/mod.rs        # Maps file extensions to grammars and language rules
 src/extract.rs         # Prints records for files, imports, and declarations
 ```
 

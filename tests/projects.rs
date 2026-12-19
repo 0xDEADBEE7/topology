@@ -2,8 +2,9 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -42,6 +43,35 @@ impl Project {
             .output()
             .unwrap()
     }
+
+    /// Read records for a project expected to parse without warnings.
+    fn records(&self) -> Vec<serde_json::Value> {
+        let out = self.run("extract");
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn pipe_at(&self, input: &str) -> Output {
+        let mut child = topo_command()
+            .arg("at")
+            .current_dir(&self.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
 }
 
 impl Drop for Project {
@@ -79,14 +109,7 @@ fn project_commands_exclude_dependencies_and_resolve_tsx() {
         String::from_utf8_lossy(&score.stderr)
     );
     assert!(score.stderr.is_empty());
-    let extract = project.run("extract");
-    assert!(extract.status.success());
-    assert!(extract.stderr.is_empty());
-    let records: Vec<serde_json::Value> = String::from_utf8(extract.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let records = project.records();
     assert_eq!(
         records
             .iter()
@@ -119,6 +142,43 @@ fn project_commands_exclude_dependencies_and_resolve_tsx() {
 }
 
 #[test]
+fn languages_share_branch_scoring_but_keep_their_own_visibility_rules() {
+    let project = Project::new();
+    let cases = [
+        (
+            "a.go",
+            "package p\nfunc Ready(ok bool) { if ok { return } }",
+            true,
+        ),
+        ("b.js", "function Ready(ok) { if (ok) return; }", false),
+        ("c.py", "def Ready(ok):\n    if ok: return", true),
+        ("d.rs", "fn Ready(ok: bool) { if ok { return; } }", false),
+        (
+            "e.svelte",
+            "<script>export function Ready(ok) { if (ok) return; }</script>",
+            true,
+        ),
+        (
+            "f.ts",
+            "function Ready(ok: boolean) { if (ok) return; }",
+            false,
+        ),
+    ];
+    for (path, source, _) in cases {
+        project.write(path, source);
+    }
+    let records = project.records();
+    let functions: Vec<_> = records.iter().filter(|r| r["type"] == "function").collect();
+    assert_eq!(functions.len(), cases.len());
+    for ((path, _, exported), f) in cases.into_iter().zip(functions) {
+        assert_eq!(f["path"], path);
+        assert_eq!(f["name"], "Ready", "{path}");
+        assert_eq!(f["exported"], exported, "{path}");
+        assert_eq!(f["metrics"]["cognitive"], 1, "{path}");
+    }
+}
+
+#[test]
 fn extract_records_signatures_grouped_imports_and_module_paths() {
     let project = Project::new();
     project.write(
@@ -126,11 +186,7 @@ fn extract_records_signatures_grouped_imports_and_module_paths() {
         "//! Builds.\nuse crate::{metrics, visit::collect};\n\npub fn build(\n    input: &str,\n) -> Result<(), Error> {\n    Ok(())\n}\n",
     );
     project.write("src/widget.ts", "export function widget() {}\n");
-    let records: Vec<serde_json::Value> = String::from_utf8(project.run("extract").stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let records = project.records();
     let named = |name: &str| records.iter().find(|r| r["name"] == name).expect(name);
     let signature = "pub fn build( input: &str, ) -> Result<(), Error>";
     assert_eq!(named("build")["signature"], signature);
@@ -273,6 +329,126 @@ fn commands_skip_unreadable_files_and_measure_broken_ones() {
 }
 
 #[test]
+fn score_places_boolean_runs_and_conditionals_on_their_operators() {
+    let project = Project::new();
+    project.write("broken.ts", "function broken( {");
+    project.write(
+        "choose.test.ts",
+        "function choose(a, b, c, d) {
+  if (a
+      && b
+      && c
+      || d) {
+    return a
+      ? b
+      : c
+  }
+  if (a && b || c) return d
+}",
+    );
+    let output = topo_command()
+        .current_dir(&project.0)
+        .args(["score", "choose.test.ts::choose"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "green    8 cog   11 lines  choose.test.ts::choose (L1–11)",
+            "   2  +1  if (a",
+            "   3  +1  && b  [1 logic]",
+            "   5  +1  || d) {  [1 logic]",
+            "   7  +2    ? b",
+            "  10  +3  if (a && b || c) return d  [1 base + 2 logic]",
+        ]
+    );
+}
+
+#[test]
+fn at_pipes_deduplicate_declarations_in_hit_order_and_skip_diagnostic_noise() {
+    let project = Project::new();
+    project.write(
+        "a file.rs",
+        "fn outer() {\n    fn inner() {}\n    inner();\n}\n",
+    );
+    project.write("more.py", "def more():\n    return 1\n");
+    let input = concat!(
+        "Checking module...\n",
+        "a file.rs:3:5: warning: consider calling something::else\n",
+        "a file.rs:3:    inner();\n",
+        "more.py:1\r\n",
+        "a file.rs:2:8\n",
+        "a file.rs:4:}\n",
+        "a file.rs:400\n",
+        "README.md:1: unrelated\n",
+        "Found 3 warnings.\n"
+    );
+    let output = project.pipe_at(input);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "a file.rs::outer (L1–4)\nmore.py::more (L1–2)\na file.rs::inner (L2–2)\n"
+    );
+    let mixed = project.pipe_at("absent.rs:3\nmore.py:2:5: code\n");
+    assert!(mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("absent.rs"));
+    assert_eq!(
+        String::from_utf8(mixed.stdout).unwrap(),
+        "more.py::more (L1–2)\n"
+    );
+    for input in ["", "noise\nmore.py:0\nmore.py:2:1000\n"] {
+        let out = project.pipe_at(input);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn byte_columns_separate_adjacent_bindings_and_their_scores() {
+    let project = Project::new();
+    let line = "const café = () => true, item = memo(() => a && b);";
+    project.write("menu.ts", line);
+    let column = line.find("item").unwrap() + 1;
+    let location = format!("menu.ts:1:{column}");
+    let run = |args: &[&str]| {
+        let out = topo_command()
+            .current_dir(&project.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let second = format!("{location}  item (L1–1)\n");
+    assert_eq!(run(&["at", &location]), second);
+    let score = run(&["score", &location]);
+    assert!(
+        score.contains("1 cog") && score.contains("a && b") && !score.contains("café"),
+        "{score}"
+    );
+    let hits = project.pipe_at(&format!("{location}:a\nmenu.ts:1:7:café\n{location}:b\n"));
+    assert_eq!(
+        String::from_utf8(hits.stdout).unwrap(),
+        format!("{second}menu.ts:1:1  café (L1–1)\n")
+    );
+    project.write("menu.ts", "const a = () => 1,\n  b = () => ready && ok;");
+    let score = run(&["score", "menu.ts:2"]);
+    assert!(
+        score.contains("::b (L2–2)") && score.contains("2  +1  b = () => ready && ok"),
+        "{score}"
+    );
+    assert!(!run(&["menu.ts:2"]).contains("const a"));
+}
+
+#[test]
 fn symbol_lookup_reads_only_the_named_file() {
     let project = Project::new();
     project.write(
@@ -402,6 +578,64 @@ fn bands_rate_lines_and_cognitive_at_their_boundaries() {
 }
 
 #[test]
+fn scores_rank_the_whole_scan_then_limit_the_display() {
+    let project = Project::new();
+    project.write(
+        "clean.rs",
+        "fn clean(x: Option<i32>) { let Some(_) = x else { return }; }",
+    );
+    let mut source = String::new();
+    for (name, branches) in [("mild", 11), ("first", 17), ("second", 17), ("medium", 15)] {
+        source += &format!(
+            "function {name}() {{ {} }}\n",
+            "if (ok) {} ".repeat(branches)
+        );
+    }
+    source += &format!("function long() {{\n{}}}\n", "  run();\n".repeat(74));
+    project.write("a.ts", &source);
+    let nested = "package/with/a/very/long/path/that/should/remain/usable/for/inspection/late.ts";
+    project.write(
+        nested,
+        &format!("function worst() {{ {} }}\n", "if (ok) {} ".repeat(19)),
+    );
+    let run = |args: &[&str]| {
+        let out = topo_command()
+            .current_dir(&project.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ranked = run(&["score"]);
+    let rows: Vec<_> = ranked.lines().collect();
+    let summary = "Files 3, functions 7, 4 red, 2 yellow";
+    assert_eq!(rows[0], summary);
+    assert_eq!(rows.len(), 7, "{ranked}");
+    let target = format!("{nested}::worst");
+    assert!(rows[1].contains(&target));
+    assert!(run(&[&target]).contains("function worst()"));
+    assert!(rows[2].contains("a.ts::first"));
+    assert!(rows[3].contains("a.ts::second"));
+    assert!(rows[4].starts_with("red") && rows[4].contains("76 lines  a.ts::long"));
+    assert!(rows[5].starts_with("yellow") && rows[5].contains("a.ts::medium"));
+    assert!(rows[6].starts_with("1 more"));
+    assert_eq!(run(&["score", "--limit", "0"]).trim(), summary);
+    assert_eq!(
+        run(&["score", "--limit", "1"]).lines().nth(1),
+        Some(rows[1])
+    );
+    let all = run(&["score", ".", "--limit", "6"]);
+    assert!(all.ends_with("a.ts::mild (L1–1)\n") && !all.contains("clean"));
+    assert_eq!(
+        run(&["score", "clean.rs"]),
+        "Files 1, functions 1, 0 red, 0 yellow\n"
+    );
+    let detail = run(&["score", "--detail"]);
+    assert!(detail.contains("clean (L1–1)") && detail.contains(summary));
+}
+
+#[test]
 fn symbol_descriptions_include_preceding_rust_and_jsdoc_comments() {
     let project = Project::new();
     project.write(
@@ -504,22 +738,31 @@ fn discovery_keeps_sources_and_skips_generated_and_installed_code() {
         "src/bin/tool.rs",
     ];
     assert_eq!(files(topo(&["extract"]).0), scanned);
-    let (table, stderr) = topo(&["score", "src", "./src", "src/types.d.ts", "README.md"]);
+    let (table, stderr) = topo(&[
+        "score",
+        "--detail",
+        "src",
+        "./src",
+        "src/types.d.ts",
+        "README.md",
+    ]);
     assert!(
         stderr.contains("README.md: skipped: unsupported language"),
         "{stderr}"
     );
     for file in ["src/App.selection.ts", "src/bin/tool.rs", "src/types.d.ts"] {
-        assert_eq!(table.matches(&format!("│ {file} ")).count(), 1, "{table}");
+        assert_eq!(table.matches(file).count(), 1, "{table}");
     }
     assert!(
-        topo(&["score"]).0.contains("│ build/build.ts "),
+        topo(&["score", "--detail"]).0.contains("  build/build.ts"),
         "score defaults to ."
     );
     #[cfg(unix)]
     {
         assert_eq!(files(topo(&["extract", "linked"]).0), ["r.rs"]);
-        assert!(topo(&["score", "linked"]).0.contains("│ linked/r.rs "));
+        assert!(topo(&["score", "--detail", "linked"])
+            .0
+            .contains("  linked/r.rs"));
         assert!(topo(&["find", "f", "linked"])
             .0
             .contains("linked/r.rs::f [function]"));
@@ -554,10 +797,8 @@ fn scans_follow_git_ignores_and_score_skips_tests_unless_asked() {
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
-    let rows = |table: String| table.lines().filter(|row| row.starts_with("│ ")).count() - 1;
-    assert_eq!(
-        rows(topo(&["score"])),
-        2,
+    assert!(
+        topo(&["score"]).starts_with("Files 2,"),
         "real.ts and ignored/j.rs outside git"
     );
     let git = Command::new("git")
@@ -568,12 +809,14 @@ fn scans_follow_git_ignores_and_score_skips_tests_unless_asked() {
     if !git.is_ok_and(|status| status.success()) {
         return;
     }
-    assert!(topo(&["score"]).contains("│ src/real.ts "));
-    assert_eq!(rows(topo(&["score"])), 1, "git ignores ignored/");
-    assert_eq!(rows(topo(&["score", "--tests"])), 11);
-    assert_eq!(
-        rows(topo(&["score", "tests"])),
-        1,
+    assert!(topo(&["score", "--detail"]).contains("  src/real.ts"));
+    assert!(
+        topo(&["score"]).starts_with("Files 1,"),
+        "git ignores ignored/"
+    );
+    assert!(topo(&["score", "--tests"]).starts_with("Files 11,"));
+    assert!(
+        topo(&["score", "tests"]).starts_with("Files 1,"),
         "a named folder is scored"
     );
     assert_eq!(

@@ -91,3 +91,8 @@ fn count_down(mut a: Option<u32>, b: bool, c: bool) -> u32 {
 
 //// A plain comment, not documentation.
 fn banner() {}
+
+fn unwrap_or_zero(value: Option<u32>) -> u32 {
+    let Some(x) = value else { return 0 };
+    x
+}

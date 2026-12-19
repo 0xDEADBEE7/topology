@@ -1,15 +1,15 @@
 //! Dispatches progressive inspection, scoring, and extraction commands.
 
+mod complexity;
 mod extract;
 mod lang;
+mod location;
 mod paths;
 mod report;
 mod syntax;
-mod table;
 mod tree;
 mod walk;
 
-use report::Options;
 use std::{ffi::OsString, path::Path};
 
 #[cfg(unix)]
@@ -18,11 +18,20 @@ extern "C" {
 }
 
 /// Every command form, printed by `--help` and with a usage error.
-const USAGE: &str = "usage: topo [<path> | <file>::<symbol>]
+const USAGE: &str = "usage: topo [<path> | <file>::<symbol> | <file>:<line>[:<column>]]
        topo find <name> [<dir>]
-       topo score [--detail] [--guide] [--tests] [<path>...]
+       topo at [<file>:<line>[:<column>]]
+       topo score [--limit N | --detail] [--guide] [--tests] [<path>...]
+       topo score [--guide] <file>::<function>
+       topo score [--guide] <file>:<line>[:<column>]
        topo extract [<path>]
-       topo --help | --version";
+       topo --help | --version
+
+score shows the top 5 red or yellow functions. Use --limit 0 for totals,
+--detail for every function, --tests to include tests, --guide for thresholds.
+Score a file::function to see which lines contribute to its complexity.
+at shows enclosing declarations. Pipe in rg -n or file:line:column diagnostics.
+Lines and byte columns start at 1.";
 
 /// Runs one command and exits 0 on success, 1 when nothing matched and 2 on an error.
 fn main() {
@@ -49,8 +58,10 @@ fn run(args: Vec<OsString>) -> Result<bool, String> {
     match args.as_slice() {
         _ if args.contains(&"--help") || args.contains(&"-h") => println!("{USAGE}"),
         ["--version" | "-V"] => println!("topo {}", env!("CARGO_PKG_VERSION")),
-        ["score", rest @ ..] => score(rest)?,
+        ["score", rest @ ..] => return score(rest),
         _ if args.iter().any(|arg| arg.starts_with('-')) => return Err(USAGE.to_owned()),
+        ["at"] => return location::pipe(),
+        ["at", target] => return location::at(target),
         ["find", name] | ["find", name, _] => return tree::find(name, args.get(2).unwrap_or(&".")),
         ["extract"] => extract::run(".")?,
         ["extract", target] => extract::run(target)?,
@@ -61,28 +72,52 @@ fn run(args: Vec<OsString>) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Scores the given paths (the working directory by default), skipping unreadable files
-/// and, unless `--tests` is given, the tests a directory scan finds.
-fn score(args: &[&str]) -> Result<(), String> {
-    let (mut options, mut tests) = (Options::default(), false);
+/// Explains one function or ranks the functions in a scan.
+fn score(args: &[&str]) -> Result<bool, String> {
+    let (mut limit, mut detail, mut tests, mut guide) = (None, false, false, false);
     let mut paths = Vec::new();
-    for arg in args {
-        match *arg {
-            "--detail" => options.detail = true,
-            "--guide" => options.guide = true,
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--limit" => {
+                let n = args.next().and_then(|n| n.parse::<usize>().ok());
+                limit = Some(n.ok_or("--limit needs a non-negative integer")?);
+            }
+            "--detail" => detail = true,
+            "--guide" => guide = true,
             "--tests" => tests = true,
             flag if flag.starts_with('-') => return Err(format!("unknown option: {flag}")),
             path => paths.push(path),
         }
     }
-    let paths = if paths.is_empty() { vec!["."] } else { paths };
-    let analysed: Vec<_> = paths::analyse(&paths, Path::new("."), tests)?.collect();
-    if analysed.is_empty() {
-        return Err("no supported source files to score (tests need --tests)".to_owned());
+    let target = paths.iter().find_map(|p| location::target(p));
+    let found = match target {
+        Some(_) if paths.len() != 1 || detail || limit.is_some() => {
+            return Err("score a function on its own, without --limit or --detail".to_owned());
+        }
+        Some((path, selector)) => tree::show_symbol(path, selector, true)?,
+        None => {
+            score_paths(&paths, limit, detail, tests)?;
+            true
+        }
+    };
+    if found && guide {
+        report::guide(target.is_some());
     }
-    report::print_table(&analysed, &options);
-    if options.guide {
-        report::print_guide(options.colour);
+    Ok(found)
+}
+
+/// Scores the given paths or the working directory by default.
+fn score_paths(
+    paths: &[&str],
+    limit: Option<usize>,
+    detail: bool,
+    tests: bool,
+) -> Result<(), String> {
+    if detail && limit.is_some() {
+        return Err("choose either --limit or --detail".to_owned());
     }
-    Ok(())
+    let paths = if paths.is_empty() { &["."] } else { paths };
+    let files = paths::analyse(paths, Path::new("."), tests)?;
+    report::score(files, (!detail).then_some(limit.unwrap_or(5)))
 }

@@ -1,15 +1,8 @@
 //! Prints one JSON record per file, import and declaration, resolving relative imports.
 
-use crate::{
-    lang::{Language, EXTENSIONS},
-    walk::{FileInfo, Import, Unit},
-};
-use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use crate::{lang::Import, walk::FileInfo};
+use serde_json::json;
+use std::{collections::HashMap, fs, path::Path};
 
 /// Prints the records of every supported file under `target`, one JSON object per line.
 pub fn run(target: &str) -> Result<(), String> {
@@ -17,104 +10,54 @@ pub fn run(target: &str) -> Result<(), String> {
     let root = target.parent().filter(|_| target.is_file());
     let root = root.unwrap_or(&target);
     for file in crate::paths::analyse(&[&target], root, true)? {
-        for record in records(root, &file) {
-            println!("{record}");
-        }
+        records(root, &file);
     }
     Ok(())
 }
 
 /// Builds a file's record, then its imports and declarations, with ids unique in the file.
-fn records(root: &Path, file: &FileInfo) -> Vec<Value> {
+fn records(root: &Path, file: &FileInfo) {
+    let write = |record: serde_json::Value| println!("{record}");
     let path = &file.path;
-    let mut records = vec![json!({
+    write(json!({
         "id": path, "type": "file", "path": path, "description": file.doc,
-        "metrics": {"language": file.language, "loc": file.loc, "parse_errors": file.parse_errors},
-    })];
+        "metrics": {"language": file.language.name(), "loc": file.loc, "parse_errors": file.parse_errors},
+    }));
     for (ordinal, import) in file.imports.iter().enumerate() {
-        records.push(json!({
+        write(json!({
             "id": format!("{path}#import:{}:{ordinal}", import.line),
             "type": "import", "path": path, "line": import.line,
             "source": import.source, "imported_name": import.name,
-            "resolved_path": resolve_import(root, path, import),
+            "resolved_path": resolve_import(root, file, import),
         }));
     }
-    for (unit, kind) in file.units() {
-        records.push(unit_record(file, unit, kind));
-    }
     let mut seen = HashMap::new();
-    for record in &mut records {
-        let id = record["id"].as_str().unwrap_or_default().to_owned();
-        let repeats: &mut usize = seen.entry(id.clone()).or_default();
+    for (unit, kind) in file.units() {
+        let key = (kind, &unit.name, unit.line_start);
+        let repeats: &mut usize = seen.entry(key).or_default();
+        let mut id = format!("{path}#{kind}:{}:{}", unit.name, unit.line_start);
         if *repeats > 0 {
-            record["id"] = format!("{id}~{repeats}").into();
+            id.push_str(&format!("~{repeats}"));
         }
         *repeats += 1;
+        let band = crate::report::function_band(unit).name();
+        let metrics = json!({"band": band, "cognitive": unit.cognitive, "loc": unit.loc});
+        write(json!({
+            "id": id, "type": kind, "path": path, "name": unit.name, "language": file.language.name(),
+            "exported": unit.exported, "parent": unit.parent, "signature": unit.signature,
+            "lines": [unit.line_start, unit.line_end], "description": unit.doc,
+            "metrics": (kind == "function").then_some(metrics),
+        }));
     }
-    records
-}
-
-/// Describes a function, with its measures and band, or a class.
-fn unit_record(file: &FileInfo, unit: &Unit, kind: &str) -> Value {
-    let band = crate::report::function_band(unit).name();
-    let metrics = json!({"band": band, "cognitive": unit.cognitive, "loc": unit.loc});
-    json!({
-        "id": format!("{}#{kind}:{}:{}", file.path, unit.name, unit.line_start),
-        "type": kind, "path": file.path, "name": unit.name, "language": file.language,
-        "exported": unit.exported, "parent": unit.parent, "signature": unit.signature,
-        "lines": [unit.line_start, unit.line_end], "description": unit.doc,
-        "metrics": (kind == "function").then_some(metrics),
-    })
 }
 
 /// Resolves a relative script specifier or Python module to a file under `root`.
-fn resolve_import(root: &Path, current: &str, import: &Import) -> Option<String> {
-    let directory = root.join(current).parent()?.to_owned();
-    let candidates = match Language::from_path(current)? {
-        _ if !import.source.starts_with('.') => return None,
-        Language::Python => python_candidates(directory, import),
-        _ => script_candidates(&directory.join(&import.source)),
-    };
+fn resolve_import(root: &Path, file: &FileInfo, import: &Import) -> Option<String> {
+    let directory = root.join(&file.path).parent()?.to_owned();
+    let candidates = file.language.import_candidates(directory, import);
     let mut files = candidates.into_iter().filter(|path| path.is_file());
     files.find_map(|file| {
         let path = file.canonicalize().ok()?;
         Some(path.strip_prefix(root).ok()?.to_string_lossy().into_owned())
     })
-}
-
-/// Lists files `from ..a.b import c` may name: each dot after the first climbs a package,
-/// and `c` may be a submodule.
-fn python_candidates(mut base: PathBuf, import: &Import) -> Vec<PathBuf> {
-    let module = import.source.trim_start_matches('.');
-    for _ in 1..import.source.len() - module.len() {
-        base.pop();
-    }
-    base.extend(module.split('.').filter(|part| !part.is_empty()));
-    let named = import.name.as_ref().map(|name| base.join(name));
-    let modules = named.into_iter().chain([base]);
-    modules
-        .flat_map(|module| [module.join("__init__.py"), module.with_extension("py")])
-        .collect()
-}
-
-/// Lists files a relative script import may name: the path itself, the path with each
-/// script extension or index file, and TypeScript sources imported by their `.js` names.
-fn script_candidates(base: &Path) -> Vec<PathBuf> {
-    let scripts = || {
-        EXTENSIONS
-            .iter()
-            .filter(|(_, language)| !matches!(language, Language::Rust | Language::Python))
-    };
-    let mut candidates = vec![base.to_owned()];
-    for (extension, _) in scripts() {
-        let mut file = base.as_os_str().to_owned();
-        file.push(format!(".{extension}"));
-        candidates.push(file.into());
-    }
-    candidates.extend(scripts().map(|(extension, _)| base.join(format!("index.{extension}"))));
-    if Language::from_path(base) == Some(Language::JavaScript) {
-        let typescript = scripts().filter(|(_, language)| *language != Language::JavaScript);
-        candidates.extend(typescript.map(|(extension, _)| base.with_extension(extension)));
-    }
-    candidates
 }

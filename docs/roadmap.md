@@ -1,6 +1,9 @@
 # Roadmap: React support first, then one tree-sitter walker
 
-Status (October 2026): M0–M8 done; released as 0.2.0.
+This is the historical plan for 0.2.0, released in October 2026. The project has
+since retired the limits on total code lines and file count. See
+[Contributing](../CONTRIBUTING.md#keep-modules-focused) for current design and
+review expectations and [Usage](usage.md) for language support and scoring.
 
 - The stash/fig scripts and their Make targets live in the untracked `.local/scripts/`
   (included by the Makefile when present).
@@ -161,8 +164,8 @@ Status (October 2026): M0–M8 done; released as 0.2.0.
   is. Documented instead: a file nested tens of thousands of levels deep (only
   generators write one) overflows the stack and aborts the run; Markdown headings such
   as `# Safety` stay descriptions; git skips unreadable directories silently.
-- Size: `src` is 9 files and 1,424 code lines, all green. Budget 9 files and 1,425 code
-  lines (the release size rounded up to the next 25); yellow share 0‰.
+- At release, `src` contained 9 files and 1,424 code lines, all green. Rounding that
+  measurement up to the next multiple of 25 produced the former 1,425-line ceiling.
 
 ## 1. Recommendation
 
@@ -172,8 +175,7 @@ keeps `make check` green, and is checked against a pinned corpus of real reposit
 (`.scripts/corpus.sh`). Pure moves are kept separate from behaviour changes, and the
 TypeScript adapter becomes the generic walker in a refactor whose output must not change.
 
-The self-quality gate changes before any code does: complexity limits apply to functions,
-and a project-wide size budget makes splitting files gain nothing.
+The release moved complexity checks from whole files to individual functions.
 
 **End state:** about 1,600 physical lines in 9 files (from 2,538 in 45), one parser for
 Rust, Python, TS/TSX and JS/JSX, and 5 dependencies.
@@ -247,26 +249,11 @@ The flags `--metrics`, `--all-metrics` and `--functions` are removed too.
 - One `BANDS` constant in report.rs drives the colours, the guide text and a `band` field
   in the JSONL output.
 
-**Rule:** never raise a band or a budget to make topo pass. If topo fails, simplify the
-code. A constant changes only with the owner's approval and a reason in the commit message.
-
-**Final self-gate** (in `tests/cli.rs`, reading `topo extract src` and Cargo.toml):
-1. No function has `band == "red"`.
-2. Lines in yellow functions are at most `MAX_YELLOW_PER_MILLE` of all function lines. It
-   starts at the measured value and ratchets down (0 since M2).
-3. Every file has a non-empty module doc, `parse_errors == 0` and `lines ≤ 400`, and
-   stderr is empty.
-4. Total code lines ≤ `MAX_LINES`, with a hard ceiling of 1,500, and files ≤ `MAX_FILES`
-   (1,425 and 9 at 0.2.0).
-5. Cargo.toml has at most 5 `[dependencies]`.
-6. Hand-computed fixtures in `tests/fixtures`, checked by `tests/cli.rs`, keep a walker bug
-   from passing the gate by under-counting: the Sonar whitepaper examples in Rust, TS and
-   Python, among others.
-
-**Budget ratchet:** after each milestone, set the budget to the measured size plus the next
-milestone's planned growth plus 25 lines; a milestone that plans to shrink the code counts
-as 0 growth until its deletions land. It never goes up. The budget counts physical lines
-until M5 and code lines from then on.
+At 0.2.0 the tests checked topo's own source with `topo extract src`. Hand-computed
+fixtures for Rust, TypeScript and Python helped detect under-counting in the walker.
+The original limits on total lines and file count aimed to discourage splitting
+files solely to improve scores. They also discouraged useful module boundaries,
+so the current checks apply directly to each file and function.
 
 ## 4. Milestones
 
@@ -279,9 +266,7 @@ until M5 and code lines from then on.
   with spaces, and has a `diff A B` mode. Per repo it records aborts and partially parsed
   files, the share of `<anonymous>` functions, bogus import sources, duplicate ids, empty
   descriptions, timings and binary size.
-- Gate: apply the existing caps (CC < 15, cognitive < 15, Halstead < 1000, LoC ≤ 60) to
-  functions only; drop the file-level CC, cognitive, Halstead and NMI asserts; cap files
-  at 400 lines; allow at most 45 files and 2,650 lines in total.
+- Apply complexity checks to functions and cap each file at 400 lines.
 - Delete the old extraction handoff doc and fix documented commands that fail.
 - **Verify:** the baseline reproduces the audit numbers (752 of 1,234 bulletproof-react
   functions are `<anonymous>`; 3 corpus repos abort).
@@ -345,8 +330,7 @@ until M5 and code lines from then on.
 - Add tree-sitter-python and tree-sitter-rust; remove syn and proc-macro2. Rust names are
   `Type::method`, `#[doc]` counts as documentation, macro bodies are skipped, trait
   default methods are measured.
-- Delete the syn adapter and the Python line heuristic; switch every language, and the
-  budget, to code lines.
+- Delete the syn adapter and the Python line heuristic. Switch every language to code lines.
 - **LoC:** −260 to −320. **Verify:** requests vs Python `ast`: 711/711 names, ≥709/711
   exact spans, 711/711 docstrings; ripgrep: 2,977 functions; topo's own function list
   matches M4 once the `Type::` prefix is stripped.
@@ -380,8 +364,7 @@ until M5 and code lines from then on.
 - Consolidate to the end-state layout; README with real command output; `docs/metrics.md`
   (definitions, sources, deviations, pitfalls); `docs/usage.md` replaces the four
   ux-patterns docs and documents the exit-code contract and how to add a language.
-- test.sh runs every command shown in the README. Set the final budget constants (measured
-  size rounded up to the next 25, at most 1,500) and tag v0.2.0.
+- Run every README command in test.sh and tag v0.2.0.
 - **Verify:** no aborts, ≤ 1% `<anonymous>`, no bogus imports; binary ≤ 5.2 MB; 0 red
   functions and ≤ 10% yellow lines on topo itself.
 
@@ -400,7 +383,7 @@ until M5 and code lines from then on.
 | extract.rs | 140 | JSONL output, ids, import resolution |
 
 Dependencies: tree-sitter, tree-sitter-typescript, tree-sitter-python, tree-sitter-rust
-and serde_json. Tests are about 500 lines and do not count toward the budget.
+and serde_json. Tests were about 500 lines.
 
 ## 6. Non-goals
 
@@ -413,7 +396,7 @@ and serde_json. Tests are about 500 lines and do not count toward the budget.
   reports.
 - clap, ignore and unicode-width; `--strict`, `--fail-on` and `.topoignore`.
 - Interim patches to the Python line heuristic or the syn adapter (both deleted in M5).
-- Deferred: hotspots and change coupling (about 80 lines; must fit under the budget).
+- Deferred: hotspots and change coupling.
 
 ## 7. Open decisions (recommended default first)
 
@@ -438,7 +421,6 @@ and serde_json. Tests are about 500 lines and do not count toward the budget.
   Python's `ast` and a function-list diff.
 - topo measuring itself: hand-computed fixtures and external cross-checks keep a
   measurement bug from passing the gate.
-- The budget turns out too tight: simplify the code; never raise the ceiling.
 - The TypeScript grammar is no longer maintained upstream: tolerant parsing and the
   regression fixtures cover new syntax.
 - Breaking CLI and JSONL changes: the contract test, `--version` and release notes.

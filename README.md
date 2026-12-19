@@ -21,11 +21,17 @@
 ```
 ---
 
-topo maps a repository's shape and rates its functions, so a person or an agent can read
-the smallest part of a codebase that answers a question. It parses Rust, Python,
-TypeScript, TSX and JavaScript with tree-sitter, runs nothing from the project (it only
-asks git which files it tracks), and stays small itself: about 1,400 lines of Rust in nine
-files, all of them green on its own score.
+**Topology is a lightweight, syntax-aware code explorer built around progressive
+disclosure.** Developers and AI agents can go from a repository tree to a file
+outline to a single function, stopping as soon as they have an answer.
+
+`topo` also ranks functions by length and cognitive complexity. Follow a score
+to the lines that contribute to it, then read the code to judge whether a change
+would help.
+
+One read-only binary uses Git for file discovery and tree-sitter to parse Rust,
+Go, Python, JavaScript and TypeScript, including React and Next.js components,
+JSX, TSX and Svelte script blocks. It runs no project code.
 
 # Install
 
@@ -95,51 +101,81 @@ tests/fixtures/typescript/declarations.ts::Counter.increment [function] (L25–2
 tests/fixtures/typescript/semantics.tsx::Store.increment [function] (L25–27)
 ```
 
-# Rate functions
+## Start from a line number
 
-`score` rates each function by its code lines and cognitive complexity and lists the
-yellow and red ones under their files (`--detail` lists every function). Tests and stories
-found by a scan are left out unless `--tests` is given.
+Use `topo at` to identify the declaration around a search hit. Drop `at` to
+read it, or use `score` to explain that function's complexity.
 
 ```console
-$ topo score --detail tests/fixtures/rust/semantics.rs
-┌──────────────────────────────────┬───────┬─────┬─────┐
-│ File                             │ Lines │ Cog │ Doc │
-├──────────────────────────────────┼───────┼─────┼─────┤
-│ tests/fixtures/rust/semantics.rs │    75 │     │ yes │
-│   sum_of_primes (L6–17)          │    12 │   7 │ yes │
-│   get_words (L19–26)             │     8 │   1 │  no │
-│   mixed (L28–38)                 │    11 │   9 │  no │
-│   Shape::new (L45–51)            │     4 │   0 │ yes │
-│   helper (L46–48)                │     3 │   0 │  no │
-│   Area::double (L56–58)          │     3 │   0 │  no │
-│   Shape::fmt (L62–64)            │     3 │   0 │  no │
-│   new (L67–69)                   │     3 │   0 │  no │
-│   usage (L71–75)                 │     5 │   0 │  no │
-│   Shape::area (L78–80)           │     3 │   0 │  no │
-│   count_down (L85–90)            │     6 │   6 │ yes │
-│   banner (L93–93)                │     1 │   0 │  no │
-└──────────────────────────────────┴───────┴─────┴─────┘
-1 files, 12 functions; 0 yellow and 0 red functions hold 0.0% and 0.0% of function lines; docs on 1/1 files and 3/12 functions
+$ topo at tests/fixtures/score/orders.py:10
+tests/fixtures/score/orders.py::dispatch (L4–14)
+$ topo tests/fixtures/svelte/Counter.svelte:13
+tests/fixtures/svelte/Counter.svelte::format (L13–13)
+  const format = (n: number) => n > 0 ? n : 0
 ```
 
-`--guide` adds the bands:
+In a pipeline, `topo at` prints each enclosing declaration once. Add a
+one-based byte column to distinguish declarations on the same line.
+
+```sh
+rg -nH 'if order\.' tests/fixtures/score | topo at
+topo at tests/fixtures/typescript/declarations.ts:69:42
+```
+
+# Find functions worth reading
+
+`topo score` counts every function in scope and shows up to five to inspect first.
+Red comes before yellow. Within each band, higher cognitive complexity comes first,
+then more code lines. A clean scan prints just the totals.
 
 ```console
-$ topo score --guide tests/fixtures/typescript/basic.ts
-┌────────────────────────────────────┬───────┬─────┬─────┐
-│ File                               │ Lines │ Cog │ Doc │
-├────────────────────────────────────┼───────┼─────┼─────┤
-│ tests/fixtures/typescript/basic.ts │    10 │     │  no │
-└────────────────────────────────────┴───────┴─────┴─────┘
-1 files, 2 functions; 0 yellow and 0 red functions hold 0.0% and 0.0% of function lines; docs on 0/1 files and 0/2 functions
-┌─────────────────┬───────┬────────┬──────┐
-│ Function metric │ Green │ Yellow │ Red  │
-├─────────────────┼───────┼────────┼──────┤
-│ Lines           │ <= 40 │  41-75 │ > 75 │
-│ Cognitive       │ <= 10 │  11-15 │ > 15 │
-└─────────────────┴───────┴────────┴──────┘
-A function takes its worst band. File lines and docs are shown, not rated.
+$ topo score tests/fixtures/score
+Files 1, functions 3, 1 red, 1 yellow
+red     16 cog   10 lines  tests/fixtures/score/orders.py::dispatch (L4–14)
+yellow  11 cog    9 lines  tests/fixtures/score/orders.py::needs_stock (L17–25)
+```
+
+Why does a ten-line function score 16? Pass its target back to `score`.
+
+```console
+$ topo score tests/fixtures/score/orders.py::dispatch
+red     16 cog   10 lines  tests/fixtures/score/orders.py::dispatch (L4–14)
+   6  +1  for order in orders:
+   7  +2    if order.paid:
+   8  +3      for depot in warehouses:
+   9  +4        if depot.has_stock(order):
+  10  +5          if order.priority:
+  12  +1          else:
+```
+
+The first two columns give the source line and the points it adds. The `if` on
+line 10 costs five points because it sits four levels deep. The `else` costs one
+at any depth. Drop `score` to read the whole function, or use `--guide` for the
+[scoring rules](./docs/metrics.md#cognitive-complexity).
+
+To focus on one package, pass its directory to `score`. Use `--limit N` to change
+the number shown, or `--limit 0` for totals alone.
+
+```console
+$ topo score --limit 0 --guide tests/fixtures/score
+Files 1, functions 3, 1 red, 1 yellow
+Yellow above 40 lines or 10 cog. Red above 75 lines or 15 cog.
+Cog measures cognitive complexity. File lines and docs are unrated.
+```
+
+`--detail` lists every function under its file, including green ones. Scans skip
+tests, stories and Python stubs unless you pass `--tests`. Naming a file explicitly
+always includes it.
+
+```console
+$ topo score --detail tests/fixtures/score/orders.py
+Band   Lines  Cog  Doc  File / function
+          21       yes  tests/fixtures/score/orders.py
+red       10   16  yes    dispatch (L4–14)
+yellow     9   11   no    needs_stock (L17–25)
+green      2    0   no    unpaid (L28–29)
+Files 1, functions 3, 1 red, 1 yellow
+Function lines 47.6% red, 42.9% yellow. Docs on 1/1 files and 1/3 functions.
 ```
 
 # Export records
@@ -155,24 +191,16 @@ $ topo extract tests/fixtures/typescript/basic.ts
 
 # Documentation
 
-- [Usage](./docs/usage.md): commands, exit codes, what topo reads, record fields, and how to
-  add a language.
-- [Metrics](./docs/metrics.md): definitions, deviations from the specifications, cross-checks
-  and pitfalls.
-- [Code style](./docs/code-style.md): writing code that reads well in topo.
-- [Roadmap](./docs/roadmap.md): how topo got here, with each milestone's measurements.
+- [Exploring a codebase with topo](./docs/skill/SKILL.md) links to worked examples for navigation and quality reviews.
+- [Usage](./docs/usage.md) covers commands, language support, exit codes and record fields.
+- [Metrics](./docs/metrics.md) explains the bands, cross-checks and limitations.
+- [Code style](./docs/code-style.md) shows how to make code easier to navigate in topo.
+- [Roadmap](./docs/roadmap.md) records the measurements behind the 0.2.0 release.
 
 # Development
 
-`make check` runs rustfmt, Clippy with warnings denied, the tests, and every command in this
-README, comparing its output with what is shown here. The tests also hold topo to its own
-standard: every source file has a module doc, at most 400 code lines and no parse errors;
-no function is yellow or red; and `src` stays within 9 files, the line budget in
-`tests/cli.rs` and 5 dependencies. The budgets only go down: when topo fails them, the code
-is simplified, never the limit raised.
-
-`.scripts/corpus.sh` checks behaviour on six real repositories pinned to fixed commits
-(excalidraw, zustand, bulletproof-react, docusaurus, requests and ripgrep): `fetch` clones
-them into `.local/corpus`, `run BIN OUT` records extract, score and tree output with a
-summary line per repository, and `diff A B` lists the files whose records changed between
-two runs, writing `B/<repo>.changed` (`IGNORE='del(.field)'` drops fields first).
+The [contributing guide](./CONTRIBUTING.md) covers the
+[design principles](./CONTRIBUTING.md#design-principles), per-file and per-function
+checks and corpus comparisons. Run `make check` for formatting, Clippy, tests and
+every console example in this README. Run `make metrics` to measure the release
+binary and score topo itself.

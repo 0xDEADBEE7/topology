@@ -1,4 +1,4 @@
-//! Exercises React assessment through the public command-line interface.
+//! Exercises language semantics and scoring through the public command-line interface.
 
 use std::{
     io::{BufRead, BufReader},
@@ -55,6 +55,61 @@ fn records(path: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Every row keeps its line number and signed points as the first two fields.
+#[test]
+fn score_explains_the_same_total_as_extract() {
+    for (path, name, expected) in [
+        ("score/orders.py", "dispatch", "6:1 7:2 8:3 9:4 10:5 12:1"),
+        ("go/primes.go", "classify", "40:1 42:4 44:1 46:1 47:3"),
+        ("go/primes.go", "SumOfPrimes", "14:1 15:2 16:3 17:1"),
+        ("rust/semantics.rs", "count_down", "86:2 89:4"),
+        ("typescript/semantics.tsx", "List", "14:2 18:2"),
+        ("rust/semantics.rs", "Shape::new", ""),
+    ] {
+        let path = format!("tests/fixtures/{path}");
+        let out = topo(&["score", &format!("{path}::{name}")]);
+        let mut rows = out.lines();
+        let header = rows.next().unwrap();
+        let mut sum = 0u64;
+        let costs = rows.map(|row| {
+            let mut fields = row.split_whitespace();
+            let line = fields.next().unwrap();
+            let points = fields.next().unwrap().strip_prefix('+').unwrap();
+            sum += points.parse::<u64>().unwrap();
+            format!("{line}:{points}")
+        });
+        assert_eq!(costs.collect::<Vec<_>>().join(" "), expected, "{out}");
+        let unit = records(&path)
+            .into_iter()
+            .find(|r| r["name"] == name)
+            .unwrap();
+        assert_eq!(unit["metrics"]["cognitive"], sum, "{out}");
+        assert!(header.contains(&format!("{sum} cog")), "{out}");
+        assert!(!out.contains('\x1b'));
+    }
+}
+
+#[test]
+fn score_explains_exact_matches_separately_and_resolves_short_names() {
+    let target = "tests/fixtures/svelte/Counter.svelte::format";
+    let score = topo(&["score", target]);
+    assert_eq!(
+        score.lines().collect::<Vec<_>>(),
+        [
+            format!("green    0 cog    1 lines  {target} (L4–4)"),
+            format!("green    1 cog    1 lines  {target} (L13–13)"),
+            "  13  +1  const format = (n: number) => n > 0 ? n : 0".to_owned(),
+        ]
+    );
+    let score = topo(&[
+        "score",
+        "--guide",
+        "tests/fixtures/python/semantics.py::area",
+    ]);
+    assert!(score.contains("::Shape.area (L41–46)"), "{score}");
+    assert!(score.contains("Logic counts runs"));
+}
+
 /// Asserts the code lines and cognitive complexity of each named function.
 fn assert_units(records: &[serde_json::Value], expected: &[(&str, u64, u64)]) {
     for (name, loc, cognitive) in expected {
@@ -67,8 +122,8 @@ fn assert_units(records: &[serde_json::Value], expected: &[(&str, u64, u64)]) {
 /// Lists the functions the score table marks as documented.
 fn documented(path: &str) -> Vec<String> {
     let table = topo(&["score", path, "--detail"]);
-    let rows = table.lines().filter(|row| row.ends_with("yes │"));
-    let names = rows.filter_map(|row| row.strip_prefix("│   ")?.split(" (L").next());
+    let rows = table.lines().filter_map(|row| row.split_once("yes    "));
+    let names = rows.filter_map(|(_, label)| label.split_once(" (L").map(|(name, _)| name));
     names.map(str::to_owned).collect()
 }
 
@@ -141,6 +196,7 @@ fn rust_and_python_semantics_name_and_rate_functions() {
             ("usage", 5, 0),
             ("Shape::area", 3, 0),
             ("count_down", 6, 6),
+            ("unwrap_or_zero", 4, 0),
         ],
     );
     let docs = documented(path);
@@ -247,7 +303,7 @@ fn declarations_carry_docs_signatures_exports_and_parents() {
 /// The score's Doc column and extract's descriptions read the same doc node.
 #[test]
 fn doc_column_matches_extracted_descriptions() {
-    for language in ["typescript", "rust", "python"] {
+    for language in ["typescript", "rust", "python", "go", "svelte"] {
         for entry in std::fs::read_dir(format!("tests/fixtures/{language}")).unwrap() {
             let path = entry.unwrap().path();
             let path = path.to_str().unwrap();
@@ -346,13 +402,143 @@ fn extract_output_matches_its_contract() {
     );
 }
 
-/// Size budget for `src` in files and code lines: the size at release 0.2.0 rounded up to
-/// the next 25. Lower it as the code shrinks; never raise it.
-const MAX_FILES: usize = 9;
-const MAX_LINES: u64 = 1_425;
-const MAX_DEPENDENCIES: usize = 5;
-/// Largest share of function lines in yellow functions, per mille; ratchets down.
-const MAX_YELLOW_PER_MILLE: u64 = 0;
+const GO_PACKAGE: &str = "tests/fixtures/go";
+const GO_FILE: &str = "tests/fixtures/go/primes.go";
+
+#[test]
+fn go_receivers_and_control_flow() {
+    let records = records(GO_FILE);
+    assert_eq!(
+        records.len(),
+        9,
+        "no anonymous functions or non-struct types"
+    );
+    assert_eq!(records[0]["metrics"]["language"], "go");
+    assert_eq!(
+        records[0]["description"],
+        "Package primes demonstrates loops, receivers and function literals."
+    );
+    assert_eq!(records[1]["source"], "fmt");
+    assert_eq!(records[2]["source"], "strings");
+    assert_eq!(records[2]["line"], 7);
+    let named = |name: &str| records.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(
+        named("SumOfPrimes")["description"],
+        "SumOfPrimes adds the primes up to max."
+    );
+    assert_eq!(named("Box")["type"], "struct");
+    assert_eq!(named("Box")["exported"], true);
+    assert_eq!(named("Box")["signature"], "type Box[T any] struct");
+    assert_eq!(named("Box.String")["parent"], "Box");
+    assert_eq!(
+        named("Box.String")["description"],
+        "String formats a result."
+    );
+    for (name, loc, cognitive, exported) in [
+        ("SumOfPrimes", 13, 7, true),
+        ("Box.String", 3, 0, true),
+        ("Box.empty", 1, 0, false),
+        ("classify", 15, 10, false),
+        ("handle", 12, 5, false),
+    ] {
+        let function = named(name);
+        assert_eq!(function["metrics"]["loc"], loc, "{name}");
+        assert_eq!(function["metrics"]["cognitive"], cognitive, "{name}");
+        assert_eq!(function["exported"], exported, "{name}");
+    }
+}
+
+#[test]
+fn go_navigation_and_test_filter() {
+    assert!(topo(&[GO_FILE]).contains("Box.String (L33–35)"));
+    assert!(topo(&["find", "String", GO_PACKAGE]).contains("primes.go::Box.String [function]"));
+    assert!(topo(&[&format!("{GO_FILE}::Box.String")]).contains("func (b *Box[T]) String() string"));
+    let score = topo(&["score", "--detail", GO_PACKAGE]);
+    assert!(score.contains("Box.String") && !score.contains("TestPrimes"));
+    assert!(topo(&["score", "--detail", "--tests", GO_PACKAGE]).contains("TestPrimes"));
+}
+
+#[test]
+fn only_scripts_contribute_to_svelte_metrics_and_exports() {
+    let records = records("tests/fixtures/svelte");
+    let [badge, counter, import, module, instance, count, plain, grow] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(badge["metrics"]["loc"], 0);
+    assert_eq!(
+        counter["metrics"],
+        serde_json::json!({"language":"svelte", "loc":7, "parse_errors":0})
+    );
+    assert_eq!(import["resolved_path"], "Badge.svelte");
+    assert_eq!(import["line"], 11);
+    assert_eq!(module["name"], "format");
+    assert_eq!(module["exported"], true);
+    assert_eq!(instance["name"], "format");
+    assert_eq!(instance["exported"], false);
+    assert_eq!(instance["metrics"]["cognitive"], 1);
+    assert_eq!(instance["description"], "Keeps the count positive.");
+    assert_eq!(count["lines"], serde_json::json!([14, 16]));
+    assert_eq!(plain["metrics"]["loc"], 1);
+    assert_eq!(grow["signature"], "export function grow()");
+}
+
+#[test]
+fn svelte_functions_are_addressable_on_their_original_lines() {
+    let file = "tests/fixtures/svelte/Counter.svelte";
+    assert!(topo(&[file]).contains("count (L14–16)"));
+    assert!(topo(&["find", "count", "tests/fixtures/svelte"]).contains("Counter.svelte::count"));
+    assert!(topo(&[&format!("{file}::count")])
+        .ends_with("  function count(items: T) {\n    return format(items.size)\n  }\n"));
+    assert!(topo(&["score", "--detail", file]).contains("count (L14–16)"));
+}
+
+#[test]
+fn framework_entry_points_keep_their_public_names_and_relative_imports() {
+    let records = records("tests/fixtures/frameworks");
+    let functions: Vec<_> = records.iter().filter(|r| r["type"] == "function").collect();
+    assert_eq!(functions.len(), 5, "the inline onClick folds into Buy");
+    for (name, path, cognitive) in [
+        ("Page", "app/items/[id]/page.tsx", 0),
+        ("GET", "app/api/items/route.ts", 1),
+        ("Buy", "app/items/buy.jsx", 1),
+        ("Cart", "app/items/buy.jsx", 0),
+        ("item", "api/views.py", 0),
+    ] {
+        let unit = functions.iter().find(|r| r["name"] == name).expect(name);
+        assert_eq!(unit["path"], path);
+        assert_eq!(unit["exported"], true, "{name}");
+        assert_eq!(unit["metrics"]["cognitive"], cognitive, "{name}");
+    }
+    for (source, target) in [
+        ("../buy", "app/items/buy.jsx"),
+        (".views", "api/views.py"),
+        (".schema", "api/schema.pyi"),
+    ] {
+        let import = records
+            .iter()
+            .find(|r| r["source"] == source)
+            .expect(source);
+        assert_eq!(import["resolved_path"], target);
+    }
+}
+
+#[test]
+fn wrapped_components_can_be_opened_by_the_names_the_page_imports() {
+    let path = "tests/fixtures/frameworks/app";
+    let buy = format!("{path}/items/buy.jsx::Buy");
+    assert!(topo(&["find", "Buy", path]).contains(&buy));
+    let source = topo(&[&buy]);
+    assert!(source.contains("memo(function BuyButton") && !source.contains("Cart"));
+}
+
+#[test]
+fn python_stubs_are_searchable_but_skipped_when_scoring_packages() {
+    let api = "tests/fixtures/frameworks/api";
+    assert!(topo(&[&format!("{api}/schema.pyi")]).contains("Item (L4–5)"));
+    assert!(topo(&["find", "Item", api]).contains("schema.pyi::Item [class]"));
+    let score = topo(&["score", "--detail", api]);
+    assert!(score.contains("views.py") && !score.contains("schema.pyi"));
+}
 
 #[test]
 fn closed_output_pipes_end_quietly() {
@@ -414,41 +600,37 @@ fn partially_parsed_files_keep_their_functions() {
 }
 
 #[test]
-fn project_meets_its_structural_quality_bands() {
-    let records = topo(&["extract", "src"]);
-    let (mut files, mut lines, mut function_lines, mut yellow_lines) = (0, 0, 0, 0);
-    for line in records.lines() {
-        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+fn source_files_and_functions_meet_their_quality_checks() {
+    let source = records("src");
+    assert!(source.iter().any(|r| r["type"] == "file"), "no files found");
+    assert!(
+        source.iter().any(|r| r["type"] == "function"),
+        "no functions found"
+    );
+    for record in source {
         let metrics = &record["metrics"];
-        let label = format!("{} {}", record["path"], record["name"]);
+        let path = record["path"].as_str().unwrap();
         if record["type"] == "file" {
-            files += 1;
-            lines += metrics["loc"].as_u64().unwrap();
             assert!(
                 record["description"]
                     .as_str()
                     .is_some_and(|doc| !doc.is_empty()),
-                "module docs: {label}"
+                "missing module description in {path}"
             );
-            assert!(metrics["loc"].as_u64().unwrap() <= 400, "LoC: {label}");
-            assert_eq!(metrics["parse_errors"], 0, "partial parse: {label}");
+            let lines = metrics["loc"].as_u64().unwrap();
+            assert!(lines <= 400, "{path} has {lines} code lines (maximum 400)");
+            assert_eq!(metrics["parse_errors"], 0, "partial parse: {path}");
         } else if record["type"] == "function" {
-            assert_ne!(metrics["band"], "red", "red function: {label}");
-            function_lines += metrics["loc"].as_u64().unwrap();
-            if metrics["band"] == "yellow" {
-                yellow_lines += metrics["loc"].as_u64().unwrap();
-            }
+            let name = record["name"].as_str().unwrap();
+            assert_eq!(metrics["band"], "green", "{path}::{name} {metrics}");
         }
     }
-    assert!(
-        1000 * yellow_lines <= MAX_YELLOW_PER_MILLE * function_lines,
-        "{yellow_lines} of {function_lines} function lines are in yellow functions"
-    );
-    assert!(
-        (1..=MAX_FILES).contains(&files),
-        "{files} files over budget"
-    );
-    assert!(lines <= MAX_LINES, "{lines} code lines over budget");
+}
+
+#[test]
+fn direct_dependencies_stay_lightweight() {
+    // Tree-sitter, serde_json and four grammars including Go.
+    const MAX_DEPENDENCIES: usize = 6;
     let dependencies = include_str!("../Cargo.toml")
         .split("[dependencies]")
         .nth(1)
@@ -483,6 +665,7 @@ fn commands_follow_the_exit_code_contract() {
     let forms = [
         "topo [<path>",
         "topo find",
+        "topo at",
         "topo score",
         "topo extract",
         "--version",
@@ -508,19 +691,49 @@ fn commands_follow_the_exit_code_contract() {
     assert_eq!(status, Some(1), "an ambiguous name lists its candidates");
     assert_eq!(candidates.lines().count(), 5, "{candidates}");
     assert!(candidates.contains("tests/fixtures/rust/impls.rs::Vec::size (L24–27)"));
+    let ambiguous = run(&["score", "tests/fixtures/rust/impls.rs::size"]);
+    assert_eq!(ambiguous, (Some(1), candidates, String::new()));
+    for name in ["missing", "Shape"] {
+        let target = format!("tests/fixtures/rust/semantics.rs::{name}");
+        let result = run(&["score", &target]);
+        assert_eq!(
+            result,
+            (
+                Some(1),
+                format!("0 matches for '{target}':\n"),
+                String::new()
+            )
+        );
+    }
     let missing = run(&["tests/fixtures/typescript/basic.ts::missing"]);
     assert_eq!(missing.0, Some(1));
     let (status, both, _) = run(&["tests/fixtures/typescript/semantics.tsx::register(…)"]);
     let shown = both.matches("::register(…) (L79–79)").count();
     assert_eq!((status, shown), (Some(0), 2), "every exact match is shown");
-    let usages: [&[&str]; 7] = [
+    let usages: &[&[&str]] = &[
         &["src", "tests"],
         &["--bogus"],
         &["find"],
         &["find", "x", "src", "tests"],
         &["find", "--bogus"],
+        &["at", "src/main.rs"],
+        &["at", "src/main.rs:bad"],
+        &["at", "src/main.rs:1:0"],
+        &["at", "src/main.rs:0"],
+        &["at", "src/main.rs:1", "src/tree.rs:1"],
+        &["src/main.rs:0"],
+        &["score", "src/main.rs:0:3"],
+        &["score", "src/main.rs:1", "src"],
+        &["score", "--detail", "src/main.rs:1"],
         &["extract", "src", "tests"],
         &["score", "--bogus"],
+        &["score", "--limit"],
+        &["score", "--limit", "bad"],
+        &["score", "--limit", "-1"],
+        &["score", "--detail", "--limit", "1"],
+        &["score", "src", "src/main.rs::main"],
+        &["score", "--limit", "1", "src/main.rs::main"],
+        &["score", "--detail", "src/main.rs::main"],
     ];
     for usage in usages {
         let (status, _, stderr) = run(usage);

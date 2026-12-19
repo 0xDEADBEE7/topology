@@ -40,7 +40,7 @@ pub fn analyse<'a>(
         let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
         fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|source| crate::walk::analyse(&name, &source))
+            .and_then(|source| crate::walk::analyse(&name, &source, None))
             .map_err(|e| eprintln!("warning: {name}: skipped: {e}"))
             .ok()
     });
@@ -66,8 +66,9 @@ fn scan(directory: &Path, tests: bool) -> Result<Vec<PathBuf>, String> {
             || TEST_NAMES.iter().any(|part| name.contains(part))
             || name.starts_with("test_")
             || name.ends_with("_test.py")
+            || name.ends_with("_test.go")
             || *name == "conftest.py";
-        Some(!(generated || hidden || excluded || test && !tests))
+        Some(!(generated || hidden || excluded || (test || name.ends_with(".pyi")) && !tests))
     };
     files.retain(|file| Language::from_path(file).is_some() && source(file) == Some(true));
     Ok(files)
@@ -89,27 +90,18 @@ fn git_files(directory: &Path) -> Vec<PathBuf> {
 /// Collects the regular files under a directory, skipping symbolic links and hidden or
 /// excluded folders.
 fn walk(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    let children = fs::read_dir(directory)
-        .map_err(|e| format!("{}: {e}", directory.display()))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    for path in children {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
+    let entries = fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
         let warn = |e| eprintln!("warning: {}: {e}; skipped", path.display());
-        let Ok(kind) = fs::symlink_metadata(&path)
-            .map(|m| m.file_type())
-            .map_err(warn)
-        else {
+        let Ok(kind) = entry.file_type().map_err(warn) else {
             continue;
         };
-        if kind.is_dir() && !name.starts_with('.') && !excluded(name) {
-            if let Err(error) = walk(&path, files) {
-                eprintln!("warning: {error}; skipped");
-            }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_dir() && !name.starts_with('.') && !excluded(&name) {
+            walk(&path, files).unwrap_or_else(|e| eprintln!("warning: {e}; skipped"));
         } else if kind.is_file() {
             files.push(path);
         }

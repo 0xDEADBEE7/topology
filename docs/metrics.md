@@ -1,16 +1,18 @@
 # Metrics
 
-`topo score` rates functions, not files. Each function gets two numbers and takes the
-worse of their bands; `topo score --guide` prints the table.
+`topo score` gives each function the worse of two bands. `topo score --guide`
+prints the thresholds.
 
 | Metric | Green | Yellow | Red |
 |---|---|---|---|
 | Code lines | ≤ 40 | 41–75 | > 75 |
 | Cognitive complexity | ≤ 10 | 11–15 | > 15 |
 
-Files show their code lines and whether they have a module doc, but are not rated, and
-neither are docs. The summary line counts yellow and red functions, the share of function
-lines they hold, and doc coverage.
+The summary counts all functions in scope, even when the list is limited.
+The [default ranking](usage.md#follow-a-score-into-the-code) uses band, cognitive
+complexity and code lines. `--detail` adds file size, documentation coverage and
+the percentage of all function lines held by each non-green band. File size and
+documentation have no effect on the rating.
 
 ## Code lines
 
@@ -26,21 +28,38 @@ it, together with a `.each` table. A callback passed to a method, as in
 line belongs to the smallest range holding it, in rows and then bytes, so functions never
 share lines: a `describe` block is not charged for its `it` units, and a component
 returned by a higher-order function owns its own body. A file's lines are all its code
-lines.
+lines. In a Svelte component only inline script bodies contribute code lines.
 
 ## Cognitive complexity
 
 topo follows the SonarSource specification (version 1.7) in every language:
 
 - `if`, ternaries, loops and `catch`/`except` add 1 plus the nesting depth.
-- `switch`/`match` adds 1 plus nesting once; its cases add nothing.
+- `switch`, `match` and Go `select` add 1 plus nesting once. Cases add nothing.
 - `else`, `else if` and `elif` add 1 and do not deepen nesting.
 - Each run of like boolean operators (`&&`, `||`, `and`, `or`) adds 1; a Rust let chain
   is a run of `&&`.
 - `??`, `?.` and Rust's `?` add nothing.
 - A labelled `break` or `continue` adds 1.
-- Unnamed callbacks, lambdas and closures fold into the function around them and nest
-  their bodies.
+- Unnamed callbacks, lambdas, closures and Go function literals fold into the enclosing
+  function and nest their bodies.
+
+`topo score file::function` shows where the points come from. For example,
+`topo score tests/fixtures/go/primes.go::classify` includes this line.
+
+```text
+  42  +4    if n == 0 && flag || n < 0 {  [1 base + 1 nesting + 2 logic]
+```
+
+The `if` adds one point. It sits inside a `switch`, adding one for nesting.
+The `&&` and `||` start two different operator runs, adding two more. A run of
+five consecutive `||` operators would add just one point.
+
+Each line appears once per function. Its signed total combines all increments
+on that line, including multiple decisions. Indentation follows the nesting depth
+of the first contribution. A boolean run appears on its first operator's line.
+The totals add up to the function's cognitive complexity even when the excerpt
+is shortened. A named nested function has its own explanation.
 
 Deviations from the specification: recursion adds nothing, named nested functions are
 units of their own, JavaScript's exemption for a "declarative" outer function is not
@@ -49,19 +68,21 @@ inside macro bodies is not measured.
 
 ## Units and names
 
-A unit is a named function, a method, or a callback that a binding, wrapper call or label
-names; other callbacks fold into their parent. Names read:
+A unit is a named function, a method, or a callback named by a binding, wrapper call
+or label. Other nested callbacks fold into their parent.
 
-- `Class.method` and `Outer.Inner.method` for class members (Python methods under
-  `if` or `try` included);
-- `Type::method` for Rust, with the implemented type's own name (`Error::from`,
-  `[u8; 4]::size`);
-- the binding for components and handlers, including through `memo` and `forwardRef`;
-- `callee("label")` for a callback passed after a string, such as `it("undoes")` or
-  `app.get("/users")`, with call arguments elided (`describe.each(…)("adds %i")`);
-- `callee(…)` for an unlabelled top-level callback, `default` for an anonymous default
-  export, and `<anonymous>` for any other top-level function nothing names, such as one
-  invoked immediately.
+- Class members use `Class.method` or `Outer.Inner.method`, including Python methods
+  under `if` or `try`.
+- Rust methods use the implemented type's name, as in `Error::from` or `[u8; 4]::size`.
+- Go methods use `Box.String` for a receiver of type `Box`, including pointer and
+  generic receivers.
+- Components and handlers use the binding through `memo` and `forwardRef`.
+  For `const Buy = memo(function BuyButton() { … })`, use `Buy`. A named function in
+  `export default memo(function Cart() { … })` keeps `Cart`.
+- A callback passed after a string keeps the label, as in `it("undoes")` or
+  `app.get("/users")`. Earlier calls omit arguments, as in `describe.each(…)("adds %i")`.
+- Unlabelled top-level callbacks use `callee(…)`. An anonymous default export takes
+  the name `default`. Other unnamed top-level functions use `<anonymous>`.
 
 Functions in objects, decorators, heritage clauses and static blocks are not class
 members.
@@ -79,20 +100,21 @@ bulletproof-react, docusaurus, requests and ripgrep; see `.scripts/corpus.sh`):
 - eslint-plugin-sonarjs (4.2.2) on the TypeScript repositories: 88% exact and 99% in the
   same band. sonarjs scores callbacks separately, ignores `||` runs and exempts JSX `&&`,
   so its numbers are lower by design.
-- The whitepaper's examples are pinned in `tests/fixtures` for each language:
+- The whitepaper's examples are pinned in `tests/fixtures` for Rust, TypeScript, Go
+  and Python.
   `sumOfPrimes` scores 7 as published (6 in Python, which has no labelled `continue`).
 
 ## Pitfalls
 
-- Size confounds most code metrics: a file-level score mostly measures length, and
-  splitting a file improves it without improving the code. topo rates functions and
-  budgets the project's total size instead (see El Emam et al., "The Confounding Effect
-  of Class Size on the Validity of Object-Oriented Metrics", IEEE TSE, 2001).
+- A file-level score can mostly reflect length. Splitting a file can improve that
+  score without making the code easier to follow. topo rates functions. When reviewing
+  a large file, look for responsibilities that can change independently. See
+  [Contributing](../CONTRIBUTING.md#keep-modules-focused) for topo's own checks.
 - A band is a reading priority, not a verdict. Long test suites, generated tables and
   reducers are often red for good reasons.
 - `score` leaves tests and stories out by default, since long test suites would dominate
   the bands; `--tests` includes them.
-- A partially parsed file (`~` in the table) is measured from tree-sitter's recovered
+- A partially parsed file (`~` in `--detail`) is measured from tree-sitter's recovered
   tree, so its numbers are approximate.
 
 ## Dropped metrics
